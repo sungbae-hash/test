@@ -1,0 +1,1079 @@
+import streamlit as st
+from infrabot_diy_python_client import diy_client
+from idcube_hive_connector import connector
+import pandas as pd
+import io
+import re
+from datetime import datetime, timedelta
+from utils import download_csv_button, create_navigation_sidebar, apply_custom_css
+
+# if 'no_call_trend_df' not in st.session_state:
+#     st.session_state['no_call_trend_df'] = None
+# if 'co_loc_list_df' not in st.session_state:
+#     st.session_state['co_loc_list_df'] = None
+
+st.set_page_config(layout="wide")
+
+st.markdown("""
+    <style>
+    /* 기본 탭 스타일 */
+    .stTabs [data-baseweb="tab"] {
+        font-weight: bold;                 /* 글자 굵게 */
+        color: #444444;                    /* 글자색 */
+        background-color: #f2f2f2;         /* 배경색 */
+        border-radius: 10px 10px 0 0;      /* 둥근 모서리 */
+        padding: 8px 16px;                 /* 내부 여백 */
+        font-size: 16px;                   /* 글자 크기 */
+        transition: all 0.3s ease;
+    }
+
+    /* 선택된 탭(active 상태) */
+    .stTabs [aria-selected="true"] {
+        color: white !important;           /* 선택된 탭 글자색 */
+        background-color: #2c7be5 !important; /* 선택된 탭 배경색 */
+        font-weight: 900 !important;       /* 선택된 탭 더 굵게 */
+        box-shadow: 0px -3px 8px rgba(0,0,0,0.1);
+    }
+
+    /* 대시보드 테이블 스타일 */
+    .dashboard-table {
+        width: 100%;
+        border-collapse: collapse;
+        margin-bottom: 20px;
+        font-family: sans-serif;
+        font-size: 14px;
+    }
+    .dashboard-table th {
+        background-color: #f8f9fa;
+        border: 1px solid #dee2e6;
+        padding: 8px;
+        text-align: center;
+        font-weight: bold;
+    }
+    .dashboard-table td {
+        border: 1px solid #dee2e6;
+        padding: 8px;
+        text-align: center;
+    }
+    .dashboard-header {
+        font-size: 1.1rem;
+        font-weight: bold;
+        margin-bottom: 10px;
+        display: flex;
+        align-items: center;
+    }
+    .dashboard-header::before {
+        content: '■';
+        margin-right: 8px;
+        font-size: 0.9rem;
+    }
+    </style>
+""", unsafe_allow_html=True)
+
+# create_navigation_sidebar()
+# apply_custom_css()
+
+if 'acc_eqp_list_df' not in st.session_state:
+    st.session_state['acc_eqp_list_df'] = None
+if 'dt_in' not in st.session_state:
+    st.session_state['dt_in'] = ''
+if 'search_result_df' not in st.session_state:
+    st.session_state['search_result_df'] = pd.DataFrame()
+
+
+@st.cache_data
+def load_equip_mapping():
+    """Load equipment mapping from the external CSV file and cache it."""
+    try:
+        df = pd.read_csv('equip_mapping.csv', dtype=str)
+        return df
+    except FileNotFoundError:
+        st.error("equip_mapping.csv 파일을 찾을 수 없습니다. 파일이 현재 디렉토리에 있는지 확인해주세요.")
+        return pd.DataFrame()
+
+def generate_equip_mapping_cte(df):
+    """Generates the SQL CTE for equip_mapping from a DataFrame."""
+    if df.empty:
+        return ""
+    
+    values_list = []
+    for _, row in df.iterrows():
+        # Escape single quotes for safety
+        zpinst = str(row['zpinst']).replace("'", "''")
+        zpeqty_code = str(row['zpeqty_code']).replace("'", "''")
+        equip_type = str(row['equip_type']).replace("'", "''")
+        system_name = str(row['system_name']).replace("'", "''")
+        values_list.append(f"('{zpinst}', '{zpeqty_code}', '{equip_type}', '{system_name}')")
+
+    values_str = ", ".join(values_list)
+
+    cte = f"""
+-- [5] 장비 유형 및 시스템 정보를 외부 파일(equip_mapping.csv)에서 동적으로 생성합니다.
+equip_mapping AS (
+    SELECT * FROM (VALUES {values_str}) AS t (zpinst, zpeqty_code, equip_type, system_name)
+)"""
+    return cte
+
+def create_sql_in_condition(column_name, values):
+    """Generates a SQL 'IN' clause string from a list or a comma-separated string."""
+    items = []
+    if isinstance(values, str):
+        items = [item.strip() for item in values.split(',') if item.strip()]
+    elif isinstance(values, list):
+        items = values
+
+    if not items:
+        return "1=1"  # If no items are selected, don't filter by this column.
+    
+    formatted_items = ", ".join([f"'{item}'" for item in items])
+    return f"{column_name} IN ({formatted_items})"
+
+# Global Options for multiselect dropdowns (Used in Tab 1 and Tab 3)
+sisul_type_options = {
+    '교환실': '001', '기지국': '002', '중계기': '003', 'RF': '004', '전송실': '005', 
+    '지역중심국': '006', '한강기지국': '007', '운용실': '008', '상호접속국사': '009', 
+    '창고': '010', '기타': '011', '부대': '012', '전송장치': '013', '플랫품': '021', 
+    'conversion': '998'
+}
+use_gubun_options = {
+    '계획': '001', '확보': '002', '인수요청': '003', '운용': '004', '서비스종료': '005',
+    '철거완료': '006', '계약해지': '007', '매각': '008', '사업계획취소': '009', 
+    '미활용': '010', '폐기': '011', 'conversion용': '998'
+}
+gongdae_gubun_options = ['공대', '단독', 'SUB']
+gongdae_gubun_mapping = {'공대': '001', '단독': '003', 'SUB': '002'}
+
+# Load data at the beginning
+equip_mapping_df = load_equip_mapping()
+
+# Tab definition updated: Added "위험요소" as Tab 3, shifted "장비 검색" to Tab 4
+tab1, tab2, tab3, tab4 = st.tabs(["ERP Data 발췌", "현황 Dashboard", "위험요소", "장비 검색"])
+
+with tab1 : 
+
+    st.title("ERP Data 발췌")
+    
+    sgg_options = [
+        '서울','부산','대구','인천','광주','대전','울산','세종','경기','강원',
+        '충북','충남','전북','전남','경북','경남','제주'
+    ]
+    
+    kostl_mapping_from_query = {
+        '40241': '인천Access Infra팀_2G', '40243': '인천Access Infra팀_3G', '40244': '인천Access Infra팀_4G', '40245': '인천Access Infra팀_5G',
+        '42162': '경기Access Infra팀_2G', '42163': '경기Access Infra팀_3G', '42164': '경기Access Infra팀_4G', '42165': '경기Access Infra팀_5G',
+        '51021': '수도권Access개선팀_2G', '51023': '수도권Access개선팀_3G', '51024': '수도권Access개선팀_4G', '51025': '수도권Access개선팀_5G',
+        '51401': '강북 Access Infra팀_2G', '51403': '강북 Access Infra팀_3G', '51404': '강북 Access Infra팀_4G', '51405': '강북 Access Infra팀_5G',
+        '51451': '강남 Access Infra팀_2G', '51453': '강남 Access Infra팀_3G', '51454': '강남 Access Infra팀_4G', '51455': '강남 Access Infra팀_5G',
+        '53251': '부산 Access Infra팀_2G', '53253': '부산 Access Infra팀_3G', '53254': '부산 Access Infra팀_4G', '53255': '부산 Access Infra팀_5G',
+        '54333': '대구 Access Infra팀_3G', '54334': '대구 Access Infra팀_4G', '54335': '대구 Access Infra팀_5G',
+        '55301': '광주 Access Infra팀_2G', '55303': '광주 Access Infra팀_3G', '55304': '광주 Access Infra팀_4G', '55305': '광주 Access Infra팀_5G',
+        '55411': '제주 Access Infra팀_2G', '55413': '제주 Access Infra팀_3G', '55414': '제주 Access Infra팀_4G', '55415': '제주 Access Infra팀_5G',
+        '55501': '전주 Access Infra팀_2G', '55503': '전주 Access Infra팀_3G', '55504': '전주 Access Infra팀_4G', '55505': '전주 Access Infra팀_5G',
+        '56301': '대전 Access Infra팀_2G', '56303': '대전 Access Infra팀_3G', '56304': '대전 Access Infra팀_4G', '56305': '대전 Access Infra팀_5G',
+        '56421': '청주 Access Infra팀_2G', '56423': '청주 Access Infra팀_3G', '56424': '청주 Access Infra팀_4G', '56425': '청주 Access Infra팀_5G',
+        '56551': '원주 Access Infra팀_2G', '56553': '원주 Access Infra팀_3G', '56554': '원주 Access Infra팀_4G', '56555': '원주 Access Infra팀_5G'
+    }
+
+    coworker_group_mapping = {
+        '강남Access': ['5100100001', '5100100002', '5100100003', '5100300004'],
+        '경기Access': ['5100100005', '5100100006', '5100300002', '5100300003', '5100300007'],
+        '강북Access': ['5100200001', '5100200004', '5100200005', '5100200006', '5100200007'],
+        '인천Access': ['5100200002', '5100200003', '5100300001', '5100300005', '5100300006', '5100300008'],
+        '경남Access': ['5300100000', '5300100001', '5300100003', '5300100004', '5300100005', '5300100008'],
+        '경북Access': ['5300100002', '5400100001', '5400100002', '5400100003', '5400100004', '5400100005', '5400100007'],
+        '서부Access': ['5500100001', '5500100002', '5500100003', '5500100004', '5500100005', '5500200001', '5500200002', '5500200003'],
+        '충청Access': ['5600100001', '5600100002', '5600100003', '5600100006', '5600300001', '5600300002', '5600300003'],
+        '강원Access': ['5600200001', '5600200002', '5600200003', '5600200004']
+    }
+
+    kostl_dropdown_options = {}
+    for code, name in kostl_mapping_from_query.items():
+        prefix = name.split('_')[0].replace(' Infra팀', '').replace('개선팀', '')
+        if prefix not in kostl_dropdown_options:
+            kostl_dropdown_options[prefix] = []
+        kostl_dropdown_options[prefix].append(code)
+
+
+    col1, col2, col3, col4, col5, col6, col7 = st.columns(7)
+
+    with col1: 
+        default_dt = (datetime.now() - timedelta(days=1)).strftime('%Y%m%d')
+        dt_in = st.text_input('dt 입력필수 ex) 20251228, 20251229', value=default_dt, key='dt_input')
+        st.session_state['dt_in'] = dt_in
+
+    with col2:
+        selected_sisul_type_names = st.multiselect(
+            '시설유형 선택', 
+            options=list(sisul_type_options.keys()),
+            default=['기지국', '중계기', 'RF']
+        )
+        sisul_type_codes = [sisul_type_options[name] for name in selected_sisul_type_names]
+    with col3:
+        selected_use_gubun_names = st.multiselect(
+            '활용구분 선택', 
+            options=list(use_gubun_options.keys()),
+            default=['인수요청', '운용']
+        )
+        use_gubun_codes = [use_gubun_options[name] for name in selected_use_gubun_names]
+    with col4:
+        selected_gongdae_gubun = st.multiselect(
+            '공대구분 선택',
+            options=gongdae_gubun_options,
+            default=gongdae_gubun_options
+        )
+        gongdae_gubun_codes = [gongdae_gubun_mapping[name] for name in selected_gongdae_gubun]
+    with col5:
+        selected_kostl_prefixes = st.multiselect(
+            '파트/포스트 선택',
+            options=list(kostl_dropdown_options.keys()),
+            default=[]
+        )
+        kostl_codes_to_filter = []
+        for prefix in selected_kostl_prefixes:
+            kostl_codes_to_filter.extend(kostl_dropdown_options[prefix])
+    with col6:
+        selected_coworker_groups = st.multiselect(
+            '현장운용팀 그룹 선택',
+            options=list(coworker_group_mapping.keys()),
+            default=[]
+        )
+        coworker_codes_to_filter = []
+        for group in selected_coworker_groups:
+            coworker_codes_to_filter.extend(coworker_group_mapping[group])
+    with col7:
+        sgg_in_list = st.multiselect(
+            '시군 선택', 
+            options=sgg_options,
+            default=[]
+        )
+
+    if st.button('ERP Data 조회'):
+        if not st.session_state['dt_in']:
+            st.warning('dt를 입력해주세요.')
+        elif not re.match(r'^\s*\d{8}(\s*,\s*\d{8})*\s*$', st.session_state['dt_in']):
+             st.warning('dt 형식이 올바르지 않습니다. ex) 20251228, 20251229')
+        elif equip_mapping_df.empty:
+            st.error("장비 매핑 데이터가 로드되지 않아 조회를 진행할 수 없습니다.")
+        else:
+            # 변수 할당
+            dt_cond = create_sql_in_condition('dt', st.session_state['dt_in'])
+            sgg_cond = create_sql_in_condition('zpsido', sgg_in_list)
+            sisul_cond = create_sql_in_condition('zpinst', sisul_type_codes)
+            use_cond = create_sql_in_condition('zpprac', use_gubun_codes)
+            kostl_cond = create_sql_in_condition('kostl', kostl_codes_to_filter)
+            coworker_cond = create_sql_in_condition('coworker', coworker_codes_to_filter)
+            gongdae_cond = create_sql_in_condition('b.zppubl', gongdae_gubun_codes)
+
+            
+            equip_mapping_cte_str = generate_equip_mapping_cte(equip_mapping_df)
+
+            with st.spinner('ERP Data 조회중.......'):
+                try:
+                    conn = connector.connect_idcube_athena()
+                    acc_eqp_list = f'''
+WITH
+{equip_mapping_cte_str},
+-- [1] 메인 테이블(zpmcode1)에서 사용자 입력 조건으로 필터링하고 최신 데이터를 추출합니다.
+zpmcode1_filtered AS (
+    SELECT *
+    FROM (
+        SELECT 
+              dt, zpcode, zpcname, zpeqty, zpinst, zpsido, zpsigg, zpdono, zpasst, zpprac, kostl, coworker, zppapo, werks
+            , CASE zpinst WHEN '002' THEN '기지국' WHEN '003' THEN '중계기' WHEN '004' THEN 'RF' ELSE zpinst END AS zpinst_name
+            , CASE zpprac WHEN '001' THEN '계획' WHEN '002' THEN '확보' WHEN '003' THEN '인수요청' WHEN '004' THEN '운용' WHEN '005' THEN '서비스종료' WHEN '006' THEN '철거완료' ELSE zpprac END AS zpprac_name
+            , CASE werks
+              WHEN '5100' THEN '수도권Network담당'
+              WHEN '5300' THEN '동부Network담당'
+              WHEN '5500' THEN '서부Network담당'
+              WHEN '5600' THEN '중부Network담당'
+              ELSE werks
+            END AS werks_name
+            , CASE kostl 
+              WHEN '40241' THEN '인천Access Infra팀_2G' WHEN '40243' THEN '인천Access Infra팀_3G' WHEN '40244' THEN '인천Access Infra팀_4G' WHEN '40245' THEN '인천Access Infra팀_5G' WHEN '42162' THEN '경기Access Infra팀_2G' WHEN '42163' THEN '경기Access Infra팀_3G' WHEN '42164' THEN '경기Access Infra팀_4G' WHEN '42165' THEN '경기Access Infra팀_5G' WHEN '51021' THEN '수도권Access개선팀_2G' WHEN '51023' THEN '수도권Access개선팀_3G' WHEN '51024' THEN '수도권Access개선팀_4G' WHEN '51025' THEN '수도권Access개선팀_5G' WHEN '51401' THEN '강북 Access Infra팀_2G' WHEN '51403' THEN '강북 Access Infra팀_3G' WHEN '51404' THEN '강북 Access Infra팀_4G' WHEN '51405' THEN '강북 Access Infra팀_5G' WHEN '51451' THEN '강남 Access Infra팀_2G' WHEN '51453' THEN '강남 Access Infra팀_3G' WHEN '51454' THEN '강남 Access Infra팀_4G' WHEN '51455' THEN '강남 Access Infra팀_5G' WHEN '53251' THEN '부산 Access Infra팀_2G' WHEN '53253' THEN '부산 Access Infra팀_3G' WHEN '53254' THEN '부산 Access Infra팀_4G' WHEN '53255' THEN '부산 Access Infra팀_5G' WHEN '54333' THEN '대구 Access Infra팀_3G' WHEN '54334' THEN '대구 Access Infra팀_4G' WHEN '54335' THEN '대구 Access Infra팀_5G' WHEN '55301' THEN '광주 Access Infra팀_2G' WHEN '55303' THEN '광주 Access Infra팀_3G' WHEN '55304' THEN '광주 Access Infra팀_4G' WHEN '55305' THEN '광주 Access Infra팀_5G' WHEN '55411' THEN '제주 Access Infra팀_2G' WHEN '55413' THEN '제주 Access Infra팀_3G' WHEN '55414' THEN '제주 Access Infra팀_4G' WHEN '55415' THEN '제주 Access Infra팀_5G' WHEN '55501' THEN '전주 Access Infra팀_2G' WHEN '55503' THEN '전주 Access Infra팀_3G' WHEN '55504' THEN '전주 Access Infra팀_4G' WHEN '55505' THEN '전주 Access Infra팀_5G' WHEN '56301' THEN '대전 Access Infra팀_2G' WHEN '56303' THEN '대전 Access Infra팀_3G' WHEN '56304' THEN '대전 Access Infra팀_4G' WHEN '56305' THEN '대전 Access Infra팀_5G' WHEN '56421' THEN '청주 Access Infra팀_2G' WHEN '56423' THEN '청주 Access Infra팀_3G' WHEN '56424' THEN '청주 Access Infra팀_4G' WHEN '56425' THEN '청주 Access Infra팀_5G' WHEN '56551' THEN '원주 Access Infra팀_2G' WHEN '56553' THEN '원주 Access Infra팀_3G' WHEN '56554' THEN '원주 Access Infra팀_4G' WHEN '56555' THEN '원주 Access Infra팀_5G'
+              ELSE kostl
+            END AS kostl_name
+            , CASE coworker 
+              WHEN '5100100001' THEN '강남품질개선팀' WHEN '5100100002' THEN '강동품질개선팀' WHEN '5100100003' THEN '관악품질개선팀' WHEN '5100100005' THEN '용인품질개선팀' WHEN '5100100006' THEN '하남품질개선팀' WHEN '5100200001' THEN '용산품질개선팀' WHEN '5100200002' THEN '일산품질개선팀' WHEN '5100200003' THEN '남양주품질개선팀' WHEN '5100200004' THEN '지하철품질개선팀' WHEN '5100200005' THEN '성수품질개선팀' WHEN '5100200006' THEN '종로품질개선팀' WHEN '5100200007' THEN '수유품질개선팀' WHEN '5100300001' THEN '남인천품질개선팀' WHEN '5100300002' THEN '수원품질개선팀' WHEN '5100300003' THEN '평택품질개선팀' WHEN '5100300004' THEN '양천품질개선팀' WHEN '5100300005' THEN '북인천품질개선팀' WHEN '5100300006' THEN '부천품질개선팀' WHEN '5100300007' THEN '분당품질개선팀' WHEN '5100300008' THEN '의정부품질개선팀' WHEN '5300100000' THEN '동부산품질개선팀' WHEN '5300100001' THEN '서부산품질개선팀' WHEN '5300100002' THEN '울산품질개선팀' WHEN '5300100003' THEN '창원품질개선팀' WHEN '5300100004' THEN '진주품질개선팀' WHEN '5300100005' THEN '김해품질개선팀' WHEN '5300100008' THEN '통영품질개선팀' WHEN '5400100001' THEN '안동품질개선팀' WHEN '5400100002' THEN '서대구품질개선팀' WHEN '5400100003' THEN '동대구품질개선팀' WHEN '5400100004' THEN '포항품질개선팀' WHEN '5400100005' THEN '구미품질개선팀' WHEN '5400100007' THEN '경산품질개선팀' WHEN '5500100001' THEN '동광주품질개선팀' WHEN '5500100002' THEN '목포품질개선팀' WHEN '5500100003' THEN '순천품질개선팀' WHEN '5500100004' THEN '제주품질개선팀' WHEN '5500100005' THEN '서광주품질개선팀' WHEN '5500200001' THEN '전주품질개선팀' WHEN '5500200002' THEN '군산품질개선팀' WHEN '5500200003' THEN '정읍품질개선팀' WHEN '5600100001' THEN '대전품질개선팀' WHEN '5600100002' THEN '천안품질개선팀' WHEN '5600100003' THEN '세종품질개선팀' WHEN '5600100006' THEN '서산품질개선팀' WHEN '5600200001' THEN '원주품질개선팀' WHEN '5600200002' THEN '강릉품질개선팀' WHEN '5600200003' THEN '춘천품질개선팀' WHEN '5600200004' THEN '삼척품질개선팀' WHEN '5600300001' THEN '서청주품질개선팀' WHEN '5600300002' THEN '충주품질개선팀' WHEN '5600300003' THEN '동청주품질개선팀'
+              ELSE coworker
+            END AS coworker_name
+            , ROW_NUMBER() OVER (PARTITION BY zpcode ORDER BY dt DESC) as rn
+        FROM o_erp.zpmcode1
+        WHERE {dt_cond}
+          AND {sisul_cond}
+          AND {sgg_cond}
+          AND {use_cond}
+          AND {kostl_cond}
+          AND {coworker_cond}
+    )
+    WHERE rn = 1
+),
+-- [2] 상세 정보 테이블(zpmcode4)에서 최신 데이터를 추출합니다.
+zpmcode4_latest AS (
+    SELECT *
+    FROM (
+        SELECT zpcode, zpkcode, zpirhi, zppubl,
+               CASE zpaffa 
+                    WHEN '001' THEN 'BUILDING' WHEN '002' THEN '일반' WHEN '003' THEN '컨테이너' WHEN '005' THEN '차량'
+                    WHEN '006' THEN '트레일러' WHEN '007' THEN '지하철' WHEN '008' THEN '옥상' WHEN '009' THEN '용달'
+                    WHEN '010' THEN '터널/지하도' WHEN '011' THEN '교각' WHEN '013' THEN '건물' WHEN '014' THEN '나대지' WHEN '099' THEN '기타'
+                    ELSE zpaffa
+               END AS zpaffa_name,
+               CASE zpstow 
+                    WHEN '001' THEN 'SKT' WHEN '002' THEN 'KT(KTF)' WHEN '003' THEN 'KT' WHEN '005' THEN 'KTF강북'
+                    WHEN '006' THEN 'LGT' WHEN '007' THEN '와이어블' WHEN '008' THEN '관공서' WHEN '009' THEN '군부대'
+                    WHEN '010' THEN '개인' WHEN '011' THEN '기타' WHEN '018' THEN 'TU미디어' WHEN '020' THEN '드림라인'
+                    WHEN '098' THEN '해당없음(P)' WHEN '099' THEN '해당없음'
+                    ELSE zpstow
+               END AS zpstow_name,
+               CASE zpirty 
+                    WHEN '001' THEN '자립철탑(A)' WHEN '002' THEN '자립철탑(삼)' WHEN '003' THEN '자립철탑(사)' WHEN '004' THEN '자립철주'
+                    WHEN '005' THEN '강관주' WHEN '006' THEN '옥상철탑(A)' WHEN '007' THEN '옥상철탑(삼)' WHEN '008' THEN '옥상철탑(사)'
+                    WHEN '009' THEN '간이폴(H)' WHEN '010' THEN '간이폴(X)' WHEN '011' THEN '벽부폴' WHEN '012' THEN '전주(I)'
+                    WHEN '013' THEN '전주(H)' WHEN '014' THEN '원폴' WHEN '015' THEN 'IP주' WHEN '016' THEN '분산폴'
+                    WHEN '017' THEN '광고탑' WHEN '019' THEN '광분산' WHEN '021' THEN 'IP주(H)' WHEN '022' THEN '환경친화형'
+                    WHEN '023' THEN '분산프레임' WHEN '024' THEN '울타리형' WHEN '025' THEN '모노폴' WHEN '028' THEN '디자인폴'
+                    WHEN '998' THEN '해당없음' WHEN '999' THEN '기타'
+                    ELSE zpirty
+               END AS zpirty_name,
+               CASE zppubl WHEN '001' THEN '공대' WHEN '002' THEN 'SUB' WHEN '003' THEN '단독' ELSE zppubl END AS zppubl_name,
+               ROW_NUMBER() OVER (PARTITION BY zpcode ORDER BY zpkcode DESC) as rn
+        FROM o_erp.zpmcode4
+        WHERE {dt_cond}
+    )
+    WHERE rn = 1
+),
+-- [3] 공용대표시설명칭 조회를 위해 전체 시설 목록(zpmcode1)에서 최신 데이터를 추출합니다.
+zpmcode1_all_latest AS (
+    SELECT *
+    FROM (
+        SELECT zpcode, zpcname, ROW_NUMBER() OVER (PARTITION BY zpcode ORDER BY dt DESC) as rn
+        FROM o_erp.zpmcode1
+        WHERE {dt_cond}
+    )
+    WHERE rn = 1
+),
+-- [4] 위경도 정보 테이블(zpmcode2)에서 최신 데이터를 추출하고 십진수 좌표로 변환합니다.
+zpmcode2_latest AS (
+    SELECT *
+    FROM (
+        SELECT zpcode,
+               ROUND(TRY_CAST(zplatm AS DOUBLE) + (TRY_CAST(zplatf AS DOUBLE) / 60.0) + ((TRY_CAST(zplats AS DOUBLE) + (COALESCE(TRY_CAST(zplatsv AS DOUBLE), 0) * 0.01)) / 3600.0), 9) AS lat_decimal,
+               ROUND(TRY_CAST(zplonm AS DOUBLE) + (TRY_CAST(zplonf AS DOUBLE) / 60.0) + ((TRY_CAST(zplons AS DOUBLE) + (COALESCE(TRY_CAST(zplonsv AS DOUBLE), 0) * 0.01)) / 3600.0), 9) AS lon_decimal,
+               ROW_NUMBER() OVER (PARTITION BY zpcode ORDER BY zplatm DESC) as rn
+        FROM o_erp.zpmcode2
+        WHERE {dt_cond}
+    )
+    WHERE rn = 1
+),
+-- [5] 무선국 정보 테이블(zpmcode3)에서 최신 데이터를 추출합니다.
+zpmcode3_latest AS (
+    SELECT *
+    FROM (
+        SELECT zpcode, zpwina, zpwino,
+               ROW_NUMBER() OVER (PARTITION BY zpcode ORDER BY zpwino) as rn
+        FROM o_erp.zpmcode3
+        WHERE {dt_cond}
+    )
+    WHERE rn = 1
+)
+-- 최종 결과를 조합하여 선택합니다.
+SELECT
+      a.dt
+    , a.zpcode AS "통합시설코드"
+    , CASE WHEN b.zppubl_name IN ('공대', '단독') THEN 1 ELSE NULL END AS "대표여부체크"
+    , b.zpkcode AS "공용대표시설코드"
+    , a.zpcname AS "통합시설국소명"
+    , d.zpwina AS "무선국명"
+    , d.zpwino AS "무선국허가번호"
+    , c.zpcname AS "공용대표시설명칭"
+    , b.zppubl_name AS "공대구분"
+    , a.zpeqty AS "zpeqty코드"
+    , eq.equip_type AS "장비유형"
+    , eq.system_name AS "시스템"
+    , a.zpinst_name AS "시설유형"
+    , a.werks_name AS "SKT본부"
+    , a.kostl_name AS "파트/포스트"
+    , a.coworker AS "coworker_code"
+    , a.coworker_name AS "현장운용팀"
+    , a.zpprac_name AS "활용구분"
+    , b.zpaffa_name AS "국사형태"
+    , b.zpstow_name AS "철탑소유"
+    , b.zpirty_name AS "철탑유형"
+    , b.zpirhi AS "철탑높이"
+    , concat(a.zpsido, ' ', a.zpsigg, ' ', a.zpdono, ' ', a.zpasst) AS "주소"
+    , CASE WHEN concat(a.zpsido, ' ', a.zpsigg, ' ', a.zpdono, ' ', a.zpasst) LIKE '% 산 %' THEN '산' ELSE NULL END AS "산여부"
+    , m.lat_decimal AS "위도_십진"
+    , m.lon_decimal AS "경도_십진"
+    , e.zptypet AS "방식"
+    , fr.earfcn_dl AS "DL주파수"
+FROM zpmcode1_filtered a
+LEFT JOIN zpmcode4_latest b ON a.zpcode = b.zpcode
+LEFT JOIN zpmcode1_all_latest c ON b.zpkcode = c.zpcode
+LEFT JOIN zpmcode2_latest m ON a.zpcode = m.zpcode
+LEFT JOIN zpmcode3_latest d ON a.zpcode = d.zpcode
+LEFT JOIN equip_mapping eq ON a.zpeqty = eq.zpeqty_code AND a.zpinst = eq.zpinst
+LEFT JOIN (
+    SELECT * FROM (
+        SELECT zpcode, zptypet, ROW_NUMBER() OVER (PARTITION BY zpcode ORDER BY zptypet) as rn
+        FROM o_erp.zrer951
+        WHERE {dt_cond}
+    ) WHERE rn = 1
+) e ON a.zpcode = e.zpcode
+LEFT JOIN (SELECT ru_intg_fclts_cd, earfcn_dl FROM d_cmn.dcmn_fclts_curst_mst_inf_1d WHERE dt = date_format(current_timestamp at time zone 'Asia/Seoul', '%Y%m%d')) as fr ON a.zpcode = fr.ru_intg_fclts_cd
+WHERE {gongdae_cond}
+                    '''    
+                    
+                    acc_eqp_list_df = pd.read_sql_query(acc_eqp_list, conn)
+                    
+                    # '중계기' 선택 시, '장비유형'에 'SPEED'가 포함된 데이터 제외
+                    if '중계기' in selected_sisul_type_names:
+                        if '장비유형' in acc_eqp_list_df.columns:
+                            # na=False: NaN 값을 False로 처리하여 에러 방지. case=False: 대소문자 구분 없이 'speed' 검색
+                            speed_filter = acc_eqp_list_df['장비유형'].str.contains('SPEED', case=False, na=False)
+                            acc_eqp_list_df = acc_eqp_list_df[~speed_filter]
+
+                    st.session_state['acc_eqp_list_df'] = acc_eqp_list_df
+                
+                except Exception as e:
+                    st.error(f"데이터 조회 중 오류가 발생했습니다: {e}")
+                    st.session_state['acc_eqp_list_df'] = pd.DataFrame()
+
+    if st.session_state['acc_eqp_list_df'] is not None:
+        df = st.session_state['acc_eqp_list_df']
+        if not df.empty:
+            st.dataframe(df.head(100), use_container_width=True)
+            download_csv_button(df, f"acc_eqp_list_", "ERP Data Down")
+        else:
+            st.warning("조회 결과가 없습니다.")
+            
+@st.cache_data
+def fetch_overall_status_data(dt_str):
+    """Fetch overall status data for the given date without filters."""
+    equip_mapping_cte_str = generate_equip_mapping_cte(load_equip_mapping())
+    if not equip_mapping_cte_str:
+        st.error("장비 매핑 데이터가 없어 전체 현황을 조회할 수 없습니다.")
+        return pd.DataFrame()
+
+    query = f'''
+WITH
+{equip_mapping_cte_str},
+-- [1] 메인 테이블(zpmcode1)에서 최신 데이터를 추출합니다.
+zpmcode1_filtered AS (
+    SELECT *
+    FROM (
+        SELECT 
+              dt, zpcode, zpcname, zpeqty, zpinst, zpsido, zpsigg, zpdono, zpasst, zpprac, kostl, coworker, zppapo, werks
+            , CASE zpinst WHEN '002' THEN '기지국' WHEN '003' THEN '중계기' WHEN '004' THEN 'RF' ELSE zpinst END AS zpinst_name
+            , CASE kostl 
+              WHEN '40241' THEN '인천Access Infra팀_2G' WHEN '40243' THEN '인천Access Infra팀_3G' WHEN '40244' THEN '인천Access Infra팀_4G' WHEN '40245' THEN '인천Access Infra팀_5G' WHEN '42162' THEN '경기Access Infra팀_2G' WHEN '42163' THEN '경기Access Infra팀_3G' WHEN '42164' THEN '경기Access Infra팀_4G' WHEN '42165' THEN '경기Access Infra팀_5G' WHEN '51021' THEN '수도권Access개선팀_2G' WHEN '51023' THEN '수도권Access개선팀_3G' WHEN '51024' THEN '수도권Access개선팀_4G' WHEN '51025' THEN '수도권Access개선팀_5G' WHEN '51401' THEN '강북 Access Infra팀_2G' WHEN '51403' THEN '강북 Access Infra팀_3G' WHEN '51404' THEN '강북 Access Infra팀_4G' WHEN '51405' THEN '강북 Access Infra팀_5G' WHEN '51451' THEN '강남 Access Infra팀_2G' WHEN '51453' THEN '강남 Access Infra팀_3G' WHEN '51454' THEN '강남 Access Infra팀_4G' WHEN '51455' THEN '강남 Access Infra팀_5G' WHEN '53251' THEN '부산 Access Infra팀_2G' WHEN '53253' THEN '부산 Access Infra팀_3G' WHEN '53254' THEN '부산 Access Infra팀_4G' WHEN '53255' THEN '부산 Access Infra팀_5G' WHEN '54333' THEN '대구 Access Infra팀_3G' WHEN '54334' THEN '대구 Access Infra팀_4G' WHEN '54335' THEN '대구 Access Infra팀_5G' WHEN '55301' THEN '광주 Access Infra팀_2G' WHEN '55303' THEN '광주 Access Infra팀_3G' WHEN '55304' THEN '광주 Access Infra팀_4G' WHEN '55305' THEN '광주 Access Infra팀_5G' WHEN '55411' THEN '제주 Access Infra팀_2G' WHEN '55413' THEN '제주 Access Infra팀_3G' WHEN '55414' THEN '제주 Access Infra팀_4G' WHEN '55415' THEN '제주 Access Infra팀_5G' WHEN '55501' THEN '전주 Access Infra팀_2G' WHEN '55503' THEN '전주 Access Infra팀_3G' WHEN '55504' THEN '전주 Access Infra팀_4G' WHEN '55505' THEN '전주 Access Infra팀_5G' WHEN '56301' THEN '대전 Access Infra팀_2G' WHEN '56303' THEN '대전 Access Infra팀_3G' WHEN '56304' THEN '대전 Access Infra팀_4G' WHEN '56305' THEN '대전 Access Infra팀_5G' WHEN '56421' THEN '청주 Access Infra팀_2G' WHEN '56423' THEN '청주 Access Infra팀_3G' WHEN '56424' THEN '청주 Access Infra팀_4G' WHEN '56425' THEN '청주 Access Infra팀_5G' WHEN '56551' THEN '원주 Access Infra팀_2G' WHEN '56553' THEN '원주 Access Infra팀_3G' WHEN '56554' THEN '원주 Access Infra팀_4G' WHEN '56555' THEN '원주 Access Infra팀_5G'
+              ELSE kostl
+            END AS kostl_name
+            , CASE coworker 
+              WHEN '5100100001' THEN '강남품질개선팀' WHEN '5100100002' THEN '강동품질개선팀' WHEN '5100100003' THEN '관악품질개선팀' WHEN '5100100005' THEN '용인품질개선팀' WHEN '5100100006' THEN '하남품질개선팀' WHEN '5100200001' THEN '용산품질개선팀' WHEN '5100200002' THEN '일산품질개선팀' WHEN '5100200003' THEN '남양주품질개선팀' WHEN '5100200004' THEN '지하철품질개선팀' WHEN '5100200005' THEN '성수품질개선팀' WHEN '5100200006' THEN '종로품질개선팀' WHEN '5100200007' THEN '수유품질개선팀' WHEN '5100300001' THEN '남인천품질개선팀' WHEN '5100300002' THEN '수원품질개선팀' WHEN '5100300003' THEN '평택품질개선팀' WHEN '5100300004' THEN '양천품질개선팀' WHEN '5100300005' THEN '북인천품질개선팀' WHEN '5100300006' THEN '부천품질개선팀' WHEN '5100300007' THEN '분당품질개선팀' WHEN '5100300008' THEN '의정부품질개선팀' WHEN '5300100000' THEN '동부산품질개선팀' WHEN '5300100001' THEN '서부산품질개선팀' WHEN '5300100002' THEN '울산품질개선팀' WHEN '5300100003' THEN '창원품질개선팀' WHEN '5300100004' THEN '진주품질개선팀' WHEN '5300100005' THEN '김해품질개선팀' WHEN '5300100008' THEN '통영품질개선팀' WHEN '5400100001' THEN '안동품질개선팀' WHEN '5400100002' THEN '서대구품질개선팀' WHEN '5400100003' THEN '동대구품질개선팀' WHEN '5400100004' THEN '포항품질개선팀' WHEN '5400100005' THEN '구미품질개선팀' WHEN '5400100007' THEN '경산품질개선팀' WHEN '5500100001' THEN '동광주품질개선팀' WHEN '5500100002' THEN '목포품질개선팀' WHEN '5500100003' THEN '순천품질개선팀' WHEN '5500100004' THEN '제주품질개선팀' WHEN '5500100005' THEN '서광주품질개선팀' WHEN '5500200001' THEN '전주품질개선팀' WHEN '5500200002' THEN '군산품질개선팀' WHEN '5500200003' THEN '정읍품질개선팀' WHEN '5600100001' THEN '대전품질개선팀' WHEN '5600100002' THEN '천안품질개선팀' WHEN '5600100003' THEN '세종품질개선팀' WHEN '5600100006' THEN '서산품질개선팀' WHEN '5600200001' THEN '원주품질개선팀' WHEN '5600200002' THEN '강릉품질개선팀' WHEN '5600200003' THEN '춘천품질개선팀' WHEN '5600200004' THEN '삼척품질개선팀' WHEN '5600300001' THEN '서청주품질개선팀' WHEN '5600300002' THEN '충주품질개선팀' WHEN '5600300003' THEN '동청주품질개선팀'
+              ELSE coworker
+            END AS coworker_name
+            , ROW_NUMBER() OVER (PARTITION BY zpcode ORDER BY dt DESC) as rn
+        FROM o_erp.zpmcode1
+        WHERE dt = '{dt_str}'
+          AND zpinst IN ('002', '003', '004') -- 기지국, 중계기, RF
+          AND zpprac IN ('003', '004') -- 인수요청, 운용
+    )
+    WHERE rn = 1
+),
+-- [2] 상세 정보 테이블(zpmcode4)에서 최신 데이터를 추출합니다.
+zpmcode4_latest AS (
+    SELECT *
+    FROM (
+        SELECT zpcode, zpkcode, zppubl,
+               CASE zppubl WHEN '001' THEN '공대' WHEN '002' THEN 'SUB' WHEN '003' THEN '단독' ELSE zppubl END AS zppubl_name,
+               ROW_NUMBER() OVER (PARTITION BY zpcode ORDER BY zpkcode DESC) as rn
+        FROM o_erp.zpmcode4
+        WHERE dt = '{dt_str}'
+    )
+    WHERE rn = 1
+)
+-- 최종 결과를 조합하여 선택합니다.
+SELECT
+      a.zpcode AS "통합시설코드"
+    , a.zpinst_name AS "시설유형"
+    , a.kostl_name AS "파트/포스트"
+    , a.coworker AS "coworker_code"
+    , a.coworker_name AS "현장운용팀"
+    , eq.equip_type AS "장비유형"
+    , eq.system_name AS "시스템"
+    , b.zpkcode AS "공용대표시설코드"
+    , b.zppubl_name AS "공대구분"
+    , e.zptypet AS "방식"
+    , fr.earfcn_dl AS "DL주파수"
+FROM zpmcode1_filtered a
+LEFT JOIN zpmcode4_latest b ON a.zpcode = b.zpcode
+LEFT JOIN equip_mapping eq ON a.zpeqty = eq.zpeqty_code AND a.zpinst = eq.zpinst
+LEFT JOIN (
+    SELECT * FROM (
+        SELECT zpcode, zptypet, ROW_NUMBER() OVER (PARTITION BY zpcode ORDER BY zptypet) as rn
+        FROM o_erp.zrer951
+        WHERE dt = '{dt_str}'
+    ) WHERE rn = 1
+) e ON a.zpcode = e.zpcode
+LEFT JOIN (SELECT ru_intg_fclts_cd, earfcn_dl FROM d_cmn.dcmn_fclts_curst_mst_inf_1d WHERE dt = date_format(current_timestamp at time zone 'Asia/Seoul', '%Y%m%d')) as fr ON a.zpcode = fr.ru_intg_fclts_cd
+    '''
+    try:
+        conn = connector.connect_idcube_athena()
+        df = pd.read_sql_query(query, conn)
+        # '중계기' 데이터에서 'SPEED' 장비유형 제외
+        if '장비유형' in df.columns:
+            is_junggyegi_speed = (df['시설유형'] == '중계기') & df['장비유형'].str.contains('SPEED', case=False, na=False)
+            df = df[~is_junggyegi_speed]
+        return df
+    except Exception as e:
+        st.error(f"전체 현황 데이터 조회 중 오류: {e}")
+        return pd.DataFrame()
+
+@st.cache_data
+def fetch_risk_factors():
+    """국립공원 위험요소 관련 데이터를 조회합니다. (최초 1회 실행 후 캐싱)"""
+    query = """
+SELECT
+    dt AS "날짜(발췌일)",
+    zpcode AS "통합시설코드",
+    zpkcode AS "공용대표시설코드",
+    zpcname AS "공용대표시설명칭",
+    zpinst AS "기지국",
+    CASE
+        WHEN coworker IN ('5100100001', '5100100002', '5100100003', '5100300004') THEN '강남Access'
+        WHEN coworker IN ('5100100005', '5100100006', '5100300002', '5100300003', '5100300007') THEN '경기Access'
+        WHEN coworker IN ('5100200001', '5100200004', '5100200005', '5100200006', '5100200007') THEN '강북Access'
+        WHEN coworker IN ('5100200002', '5100200003', '5100300001', '5100300005', '5100300006', '5100300008') THEN '인천Access'
+        WHEN coworker IN ('5300100000', '5300100001', '5300100003', '5300100004', '5300100005', '5300100008') THEN '경남Access'
+        WHEN coworker IN ('5300100002', '5400100001', '5400100002', '5400100003', '5400100004', '5400100005', '5400100007') THEN '경북Access'
+        WHEN coworker IN ('5500100001', '5500100002', '5500100003', '5500100004', '5500100005', '5500200001', '5500200002', '5500200003') THEN '서부Access'
+        WHEN coworker IN ('5600100001', '5600100002', '5600100003', '5600100006', '5600300001', '5600300002', '5600300003') THEN '충청Access'
+        WHEN coworker IN ('5600200001', '5600200002', '5600200003', '5600200004') THEN '강원Access'
+        ELSE coworker
+    END AS "현장운용팀",
+    erpjuso AS "ERP주소",
+    kkojuso AS "카카오주소",
+    kukrip AS "국립공원명칭"
+FROM p_onsn1101943.kukrip_erp_002
+WHERE dt = '20260106'
+AND kukrip IS NOT NULL AND kukrip != ''
+
+UNION ALL
+
+SELECT
+    dt AS "날짜(발췌일)",
+    zpcode AS "통합시설코드",
+    zpkcode AS "공용대표시설코드",
+    zpcname AS "공용대표시설명칭",
+    zpinst AS "기지국",
+    CASE
+        WHEN coworker IN ('5100100001', '5100100002', '5100100003', '5100300004') THEN '강남Access'
+        WHEN coworker IN ('5100100005', '5100100006', '5100300002', '5100300003', '5100300007') THEN '경기Access'
+        WHEN coworker IN ('5100200001', '5100200004', '5100200005', '5100200006', '5100200007') THEN '강북Access'
+        WHEN coworker IN ('5100200002', '5100200003', '5100300001', '5100300005', '5100300006', '5100300008') THEN '인천Access'
+        WHEN coworker IN ('5300100000', '5300100001', '5300100003', '5300100004', '5300100005', '5300100008') THEN '경남Access'
+        WHEN coworker IN ('5300100002', '5400100001', '5400100002', '5400100003', '5400100004', '5400100005', '5400100007') THEN '경북Access'
+        WHEN coworker IN ('5500100001', '5500100002', '5500100003', '5500100004', '5500100005', '5500200001', '5500200002', '5500200003') THEN '서부Access'
+        WHEN coworker IN ('5600100001', '5600100002', '5600100003', '5600100006', '5600300001', '5600300002', '5600300003') THEN '충청Access'
+        WHEN coworker IN ('5600200001', '5600200002', '5600200003', '5600200004') THEN '강원Access'
+        ELSE coworker
+    END AS "현장운용팀",
+    erpjuso AS "ERP주소",
+    kkojuso AS "카카오주소",
+    kukrip AS "국립공원명칭"
+FROM p_onsn1101943.san003
+WHERE dt = '20260112'
+AND kukrip IS NOT NULL AND kukrip != ''
+    """
+    try:
+        conn = connector.connect_idcube_athena()
+        return pd.read_sql_query(query, conn)
+    except Exception as e:
+        st.error(f"위험요소 데이터 조회 중 오류: {e}")
+        return pd.DataFrame()
+
+@st.cache_data
+def fetch_daily_snapshot(dt_str):
+    """
+    방법 1 적용: 검색 속도 향상을 위해 '일일 통합 스냅샷'을 메모리에 캐싱하여 사용합니다.
+    (실제 운영 환경에서는 이 쿼리의 결과를 별도 테이블로 매일 생성하여 조회하는 것을 권장합니다.)
+    """
+    equip_mapping_df = load_equip_mapping()
+    equip_mapping_cte_str = generate_equip_mapping_cte(equip_mapping_df)
+    
+    if not equip_mapping_cte_str:
+        return pd.DataFrame()
+
+    query = f"""
+WITH
+{equip_mapping_cte_str},
+-- [1] 메인 테이블(zpmcode1)에서 최신 데이터를 추출합니다.
+zpmcode1_latest AS (
+    SELECT * FROM (
+        SELECT 
+              dt, zpcode, zpcname, zpeqty, zpinst, zpsido, zpsigg, zpdono, zpasst, zpprac, kostl, coworker, zppapo, werks
+            , CASE zpinst WHEN '002' THEN '기지국' WHEN '003' THEN '중계기' WHEN '004' THEN 'RF' ELSE zpinst END AS zpinst_name
+            , CASE zpprac WHEN '001' THEN '계획' WHEN '002' THEN '확보' WHEN '003' THEN '인수요청' WHEN '004' THEN '운용' WHEN '005' THEN '서비스종료' WHEN '006' THEN '철거완료' ELSE zpprac END AS zpprac_name
+            , CASE werks WHEN '5100' THEN '수도권Network담당' WHEN '5300' THEN '동부Network담당' WHEN '5500' THEN '서부Network담당' WHEN '5600' THEN '중부Network담당' ELSE werks END AS werks_name
+            , CASE kostl WHEN '40241' THEN '인천Access Infra팀_2G' WHEN '40243' THEN '인천Access Infra팀_3G' WHEN '40244' THEN '인천Access Infra팀_4G' WHEN '40245' THEN '인천Access Infra팀_5G' WHEN '42162' THEN '경기Access Infra팀_2G' WHEN '42163' THEN '경기Access Infra팀_3G' WHEN '42164' THEN '경기Access Infra팀_4G' WHEN '42165' THEN '경기Access Infra팀_5G' WHEN '51021' THEN '수도권Access개선팀_2G' WHEN '51023' THEN '수도권Access개선팀_3G' WHEN '51024' THEN '수도권Access개선팀_4G' WHEN '51025' THEN '수도권Access개선팀_5G' WHEN '51401' THEN '강북 Access Infra팀_2G' WHEN '51403' THEN '강북 Access Infra팀_3G' WHEN '51404' THEN '강북 Access Infra팀_4G' WHEN '51405' THEN '강북 Access Infra팀_5G' WHEN '51451' THEN '강남 Access Infra팀_2G' WHEN '51453' THEN '강남 Access Infra팀_3G' WHEN '51454' THEN '강남 Access Infra팀_4G' WHEN '51455' THEN '강남 Access Infra팀_5G' WHEN '53251' THEN '부산 Access Infra팀_2G' WHEN '53253' THEN '부산 Access Infra팀_3G' WHEN '53254' THEN '부산 Access Infra팀_4G' WHEN '53255' THEN '부산 Access Infra팀_5G' WHEN '54333' THEN '대구 Access Infra팀_3G' WHEN '54334' THEN '대구 Access Infra팀_4G' WHEN '54335' THEN '대구 Access Infra팀_5G' WHEN '55301' THEN '광주 Access Infra팀_2G' WHEN '55303' THEN '광주 Access Infra팀_3G' WHEN '55304' THEN '광주 Access Infra팀_4G' WHEN '55305' THEN '광주 Access Infra팀_5G' WHEN '55411' THEN '제주 Access Infra팀_2G' WHEN '55413' THEN '제주 Access Infra팀_3G' WHEN '55414' THEN '제주 Access Infra팀_4G' WHEN '55415' THEN '제주 Access Infra팀_5G' WHEN '55501' THEN '전주 Access Infra팀_2G' WHEN '55503' THEN '전주 Access Infra팀_3G' WHEN '55504' THEN '전주 Access Infra팀_4G' WHEN '55505' THEN '전주 Access Infra팀_5G' WHEN '56301' THEN '대전 Access Infra팀_2G' WHEN '56303' THEN '대전 Access Infra팀_3G' WHEN '56304' THEN '대전 Access Infra팀_4G' WHEN '56305' THEN '대전 Access Infra팀_5G' WHEN '56421' THEN '청주 Access Infra팀_2G' WHEN '56423' THEN '청주 Access Infra팀_3G' WHEN '56424' THEN '청주 Access Infra팀_4G' WHEN '56425' THEN '청주 Access Infra팀_5G' WHEN '56551' THEN '원주 Access Infra팀_2G' WHEN '56553' THEN '원주 Access Infra팀_3G' WHEN '56554' THEN '원주 Access Infra팀_4G' WHEN '56555' THEN '원주 Access Infra팀_5G' ELSE kostl END AS kostl_name
+            , CASE coworker WHEN '5100100001' THEN '강남품질개선팀' WHEN '5100100002' THEN '강동품질개선팀' WHEN '5100100003' THEN '관악품질개선팀' WHEN '5100100005' THEN '용인품질개선팀' WHEN '5100100006' THEN '하남품질개선팀' WHEN '5100200001' THEN '용산품질개선팀' WHEN '5100200002' THEN '일산품질개선팀' WHEN '5100200003' THEN '남양주품질개선팀' WHEN '5100200004' THEN '지하철품질개선팀' WHEN '5100200005' THEN '성수품질개선팀' WHEN '5100200006' THEN '종로품질개선팀' WHEN '5100200007' THEN '수유품질개선팀' WHEN '5100300001' THEN '남인천품질개선팀' WHEN '5100300002' THEN '수원품질개선팀' WHEN '5100300003' THEN '평택품질개선팀' WHEN '5100300004' THEN '양천품질개선팀' WHEN '5100300005' THEN '북인천품질개선팀' WHEN '5100300006' THEN '부천품질개선팀' WHEN '5100300007' THEN '분당품질개선팀' WHEN '5100300008' THEN '의정부품질개선팀' WHEN '5300100000' THEN '동부산품질개선팀' WHEN '5300100001' THEN '서부산품질개선팀' WHEN '5300100002' THEN '울산품질개선팀' WHEN '5300100003' THEN '창원품질개선팀' WHEN '5300100004' THEN '진주품질개선팀' WHEN '5300100005' THEN '김해품질개선팀' WHEN '5300100008' THEN '통영품질개선팀' WHEN '5400100001' THEN '안동품질개선팀' WHEN '5400100002' THEN '서대구품질개선팀' WHEN '5400100003' THEN '동대구품질개선팀' WHEN '5400100004' THEN '포항품질개선팀' WHEN '5400100005' THEN '구미품질개선팀' WHEN '5400100007' THEN '경산품질개선팀' WHEN '5500100001' THEN '동광주품질개선팀' WHEN '5500100002' THEN '목포품질개선팀' WHEN '5500100003' THEN '순천품질개선팀' WHEN '5500100004' THEN '제주품질개선팀' WHEN '5500100005' THEN '서광주품질개선팀' WHEN '5500200001' THEN '전주품질개선팀' WHEN '5500200002' THEN '군산품질개선팀' WHEN '5500200003' THEN '정읍품질개선팀' WHEN '5600100001' THEN '대전품질개선팀' WHEN '5600100002' THEN '천안품질개선팀' WHEN '5600100003' THEN '세종품질개선팀' WHEN '5600100006' THEN '서산품질개선팀' WHEN '5600200001' THEN '원주품질개선팀' WHEN '5600200002' THEN '강릉품질개선팀' WHEN '5600200003' THEN '춘천품질개선팀' WHEN '5600200004' THEN '삼척품질개선팀' WHEN '5600300001' THEN '서청주품질개선팀' WHEN '5600300002' THEN '충주품질개선팀' WHEN '5600300003' THEN '동청주품질개선팀' ELSE coworker END AS coworker_name
+            , ROW_NUMBER() OVER (PARTITION BY zpcode ORDER BY dt DESC) as rn
+        FROM o_erp.zpmcode1
+        WHERE dt = '{dt_str}'
+          AND zpcode IN (SELECT zpcode FROM target_zpcodes) -- [핵심] 대상 장비만 필터링
+          AND {sisul_cond}
+          AND {use_cond}
+    ) WHERE rn = 1
+),
+-- [Data 2] 대상 장비들의 상세 정보를 조회합니다.
+zpmcode4_latest AS (
+    SELECT * FROM (
+        SELECT zpcode, zpkcode, zpirhi, zppubl,
+               CASE zpaffa WHEN '001' THEN 'BUILDING' WHEN '002' THEN '일반' WHEN '003' THEN '컨테이너' WHEN '005' THEN '차량' WHEN '006' THEN '트레일러' WHEN '007' THEN '지하철' WHEN '008' THEN '옥상' WHEN '009' THEN '용달' WHEN '010' THEN '터널/지하도' WHEN '011' THEN '교각' WHEN '013' THEN '건물' WHEN '014' THEN '나대지' WHEN '099' THEN '기타' ELSE zpaffa END AS zpaffa_name,
+               CASE zpstow WHEN '001' THEN 'SKT' WHEN '002' THEN 'KT(KTF)' WHEN '003' THEN 'KT' WHEN '005' THEN 'KTF강북' WHEN '006' THEN 'LGT' WHEN '007' THEN '와이어블' WHEN '008' THEN '관공서' WHEN '009' THEN '군부대' WHEN '010' THEN '개인' WHEN '011' THEN '기타' WHEN '018' THEN 'TU미디어' WHEN '020' THEN '드림라인' WHEN '098' THEN '해당없음(P)' WHEN '099' THEN '해당없음' ELSE zpstow END AS zpstow_name,
+               CASE zpirty WHEN '001' THEN '자립철탑(A)' WHEN '002' THEN '자립철탑(삼)' WHEN '003' THEN '자립철탑(사)' WHEN '004' THEN '자립철주' WHEN '005' THEN '강관주' WHEN '006' THEN '옥상철탑(A)' WHEN '007' THEN '옥상철탑(삼)' WHEN '008' THEN '옥상철탑(사)' WHEN '009' THEN '간이폴(H)' WHEN '010' THEN '간이폴(X)' WHEN '011' THEN '벽부폴' WHEN '012' THEN '전주(I)' WHEN '013' THEN '전주(H)' WHEN '014' THEN '원폴' WHEN '015' THEN 'IP주' WHEN '016' THEN '분산폴' WHEN '017' THEN '광고탑' WHEN '019' THEN '광분산' WHEN '021' THEN 'IP주(H)' WHEN '022' THEN '환경친화형' WHEN '023' THEN '분산프레임' WHEN '024' THEN '울타리형' WHEN '025' THEN '모노폴' WHEN '028' THEN '디자인폴' WHEN '998' THEN '해당없음' WHEN '999' THEN '기타' ELSE zpirty END AS zpirty_name,
+               CASE zppubl WHEN '001' THEN '공대' WHEN '002' THEN 'SUB' WHEN '003' THEN '단독' ELSE zppubl END AS zppubl_name,
+               ROW_NUMBER() OVER (PARTITION BY zpcode ORDER BY zpkcode DESC) as rn
+        FROM o_erp.zpmcode4
+        WHERE dt = '{dt_str}'
+          AND zpcode IN (SELECT zpcode FROM target_zpcodes) -- [핵심] 대상 장비만 필터링
+    ) WHERE rn = 1
+),
+-- [Data 3] 공용대표시설명칭 조회를 위해 관련 시설 정보만 추출합니다.
+zpmcode1_all_latest AS (
+    SELECT * FROM (
+        SELECT zpcode, zpcname, ROW_NUMBER() OVER (PARTITION BY zpcode ORDER BY dt DESC) as rn
+        FROM o_erp.zpmcode1
+        WHERE dt = '{dt_str}'
+          -- 최적화: 검색된 결과에 포함된 '공용대표시설코드'에 해당하는 장비만 조회
+          AND zpcode IN (SELECT DISTINCT zpkcode FROM zpmcode4_latest WHERE zpkcode IS NOT NULL)
+    ) WHERE rn = 1
+),
+-- [Data 4] 대상 장비들의 위경도 정보를 조회합니다.
+zpmcode2_latest AS (
+    SELECT * FROM (
+        SELECT zpcode,
+               ROUND(TRY_CAST(zplatm AS DOUBLE) + (TRY_CAST(zplatf AS DOUBLE) / 60.0) + ((TRY_CAST(zplats AS DOUBLE) + (COALESCE(TRY_CAST(zplatsv AS DOUBLE), 0) * 0.01)) / 3600.0), 9) AS lat_decimal,
+               ROUND(TRY_CAST(zplonm AS DOUBLE) + (TRY_CAST(zplonf AS DOUBLE) / 60.0) + ((TRY_CAST(zplons AS DOUBLE) + (COALESCE(TRY_CAST(zplonsv AS DOUBLE), 0) * 0.01)) / 3600.0), 9) AS lon_decimal,
+               ROW_NUMBER() OVER (PARTITION BY zpcode ORDER BY zplatm DESC) as rn
+        FROM o_erp.zpmcode2
+        WHERE dt = '{dt_str}'
+          AND zpcode IN (SELECT zpcode FROM target_zpcodes)
+    ) WHERE rn = 1
+),
+-- [Data 5] 대상 장비들의 무선국 정보를 조회합니다.
+zpmcode3_latest AS (
+    SELECT * FROM (
+        SELECT zpcode, zpwina, zpwino,
+               ROW_NUMBER() OVER (PARTITION BY zpcode ORDER BY zpwino) as rn
+        FROM o_erp.zpmcode3
+        WHERE dt = '{dt_str}'
+          AND zpcode IN (SELECT zpcode FROM target_zpcodes)
+    ) WHERE rn = 1
+)
+SELECT
+      a.dt
+    , a.zpcode AS "통합시설코드"
+    , CASE WHEN b.zppubl_name IN ('공대', '단독') THEN 1 ELSE NULL END AS "대표여부체크"
+    , b.zpkcode AS "공용대표시설코드"
+    , a.zpcname AS "통합시설국소명"
+    , d.zpwina AS "무선국명"
+    , d.zpwino AS "무선국허가번호"
+    , c.zpcname AS "공용대표시설명칭"
+    , b.zppubl_name AS "공대구분"
+    , a.zpeqty AS "zpeqty코드"
+    , eq.equip_type AS "장비유형"
+    , eq.system_name AS "시스템"
+    , a.zpinst_name AS "시설유형"
+    , a.werks_name AS "SKT본부"
+    , a.kostl_name AS "파트/포스트"
+    , a.coworker_name AS "현장운용팀"
+    , a.zpprac_name AS "활용구분"
+    , b.zpaffa_name AS "국사형태"
+    , b.zpstow_name AS "철탑소유"
+    , b.zpirty_name AS "철탑유형"
+    , b.zpirhi AS "철탑높이"
+    , concat(a.zpsido, ' ', a.zpsigg, ' ', a.zpdono, ' ', a.zpasst) AS "주소"
+    , CASE WHEN concat(a.zpsido, ' ', a.zpsigg, ' ', a.zpdono, ' ', a.zpasst) LIKE '% 산 %' THEN '산' ELSE NULL END AS "산여부"
+    , m.lat_decimal AS "위도_십진"
+    , m.lon_decimal AS "경도_십진"
+    , e.zptypet AS "방식"
+    , fr.earfcn_dl AS "DL주파수"
+FROM zpmcode1_filtered a
+LEFT JOIN zpmcode4_latest b ON a.zpcode = b.zpcode
+LEFT JOIN zpmcode1_all_latest c ON b.zpkcode = c.zpcode
+LEFT JOIN zpmcode2_latest m ON a.zpcode = m.zpcode
+LEFT JOIN zpmcode3_latest d ON a.zpcode = d.zpcode
+LEFT JOIN equip_mapping eq ON a.zpeqty = eq.zpeqty_code AND a.zpinst = eq.zpinst
+LEFT JOIN (
+    SELECT * FROM (
+        SELECT zpcode, zptypet, ROW_NUMBER() OVER (PARTITION BY zpcode ORDER BY zptypet) as rn
+        FROM o_erp.zrer951
+        WHERE dt = '{dt_str}'
+    ) WHERE rn = 1
+) e ON a.zpcode = e.zpcode
+LEFT JOIN (SELECT ru_intg_fclts_cd, earfcn_dl FROM d_cmn.dcmn_fclts_curst_mst_inf_1d WHERE dt = date_format(current_timestamp at time zone 'Asia/Seoul', '%Y%m%d')) as fr ON a.zpcode = fr.ru_intg_fclts_cd
+WHERE {gongdae_cond}
+"""
+    try:
+        conn = connector.connect_idcube_athena()
+        return pd.read_sql_query(query, conn)
+    except Exception as e:
+        st.error(f"Error fetching search results: {e}")
+        return pd.DataFrame()
+
+def render_coworker_dashboard(df):
+    """현장운용팀 그룹 및 팀별 상세 현황 대시보드를 렌더링합니다."""
+    st.subheader("현장운용팀별 상세 현황")
+    if df is None or df.empty:
+        st.info("표시할 데이터가 없습니다.")
+        return
+
+    # coworker 코드를 그룹으로 매핑하는 역방향 딕셔너리 생성
+    coworker_code_to_group = {
+        code: group
+        for group, codes in coworker_group_mapping.items()
+        for code in codes
+    }
+    
+    df_copy = df.copy()
+    
+    # '현장운용팀 그룹' 컬럼 추가 (매핑되지 않은 코드는 '미지정'으로 처리)
+    if 'coworker_code' in df_copy.columns:
+        df_copy['현장운용팀 그룹'] = df_copy['coworker_code'].map(coworker_code_to_group).fillna('미지정')
+    else:
+        st.warning("'coworker_code' 컬럼이 없어 현장운용팀별 현황을 표시할 수 없습니다.")
+        return
+
+    # 장비 분류 컬럼 생성 (기존 대시보드 로직과 동일하게)
+    is_femto = (df_copy['시설유형'] == '중계기') & (df_copy['장비유형'].str.contains('FEMTO', na=False))
+    is_lora = (df_copy['시설유형'] == '기지국') & (df_copy['장비유형'].str.contains('LRGW', na=False))
+    
+    def classify_equip(row):
+        # is_femto와 is_lora는 boolean Series이므로 row.name (인덱스)을 사용하여 접근
+        if is_femto.get(row.name, False): return 'FEMTO'
+        if is_lora.get(row.name, False): return 'LORA'
+        if row['시설유형'] == '기지국': return '기지국'
+        if row['시설유형'] == '중계기': return '중계기'
+        if row['시설유형'] == 'RF': return 'RF중계기'
+        return '기타'
+    
+    df_copy['장비분류'] = df_copy.apply(classify_equip, axis=1)
+
+    # 피벗 테이블을 사용하여 데이터 집계
+    pivot_df = pd.pivot_table(
+        df_copy,
+        values='통합시설코드',
+        index=['현장운용팀 그룹', '현장운용팀'],
+        columns=['장비분류'],
+        aggfunc='count',
+        fill_value=0,
+        margins=True, # 그룹별 합계 및 총 합계 추가
+        margins_name='합계'
+    )
+
+    # 필요한 컬럼만 선택하고 순서 지정
+    required_cols = ['기지국', '중계기', 'RF중계기', 'FEMTO', 'LORA']
+    display_cols = [col for col in required_cols if col in pivot_df.columns]
+    
+    if display_cols: # 표시할 데이터가 있을 경우에만 출력
+        # 총 합계 컬럼 추가
+        pivot_df['총계'] = pivot_df[display_cols].sum(axis=1)
+        display_cols.append('총계')
+        
+        st.dataframe(pivot_df[display_cols], use_container_width=True)
+    else:
+        st.info("집계할 장비 데이터가 없습니다.")
+
+with tab2 : 
+    st.title("현황 Dashboard")
+    
+    tab2_1, tab2_2 = st.tabs(["조회결과 Dashboard", "전체현황 Dashboard"])
+
+    with tab2_1:
+        if st.session_state['acc_eqp_list_df'] is not None and not st.session_state['acc_eqp_list_df'].empty:
+            df = st.session_state['acc_eqp_list_df']
+            
+            is_femto = (df['시설유형'] == '중계기') & (df['장비유형'].str.contains('FEMTO', na=False))
+            is_lora = (df['시설유형'] == '기지국') & (df['장비유형'].str.contains('LRGW', na=False))
+            
+            df_femto = df[is_femto]
+            df_lora = df[is_lora]
+            
+            df_gijiguk = df[(df['시설유형'] == '기지국') & (~is_lora)]
+            df_junggyegi = df[(df['시설유형'] == '중계기') & (~is_femto)]
+            df_rf = df[df['시설유형'] == 'RF']
+
+            def get_stat_dict(subset, full=True):
+                if subset is None or subset.empty:
+                    if full:
+                        return {"Site수(공대/단독)": "0", "시설 수": "0", "5G": "0", "4G": "0", "WCDMA": "0"}
+                    else:
+                        return {"시설 수": "0"}
+
+                if full:
+                    site_subset = subset[subset['공대구분'].isin(['공대', '단독'])]
+                    site_count = site_subset['공용대표시설코드'].nunique()
+                    res = {
+                        "Site수(공대/단독)": f"{site_count:,}",
+                        "시설 수": f"{len(subset):,}",
+                        "5G": f"{len(subset[subset['시스템'] == '5G']):,}",
+                        "4G": f"{len(subset[subset['시스템'] == 'LTE']):,}",
+                        "WCDMA": f"{len(subset[subset['시스템'] == 'WCDMA']):,}"
+                    }
+                else:
+                    res = {"시설 수": f"{len(subset):,}"}
+                return res
+
+            def render_dashboard_column(title, stats):
+                html = f"<div class='dashboard-header'>{title}</div>"
+                html += "<table class='dashboard-table'><thead><tr><th>구분</th><th>현황</th></tr></thead><tbody>"
+                for k, v in stats.items():
+                    html += f"<tr><td>{k}</td><td>{v}</td></tr>"
+                html += "</tbody></table>"
+                st.markdown(html, unsafe_allow_html=True)
+
+            col1, col2, col3, col4, col5 = st.columns(5)
+            with col1: render_dashboard_column("기지국", get_stat_dict(df_gijiguk))
+            with col2: render_dashboard_column("중계기", get_stat_dict(df_junggyegi))
+            with col3: render_dashboard_column("RF중계기", get_stat_dict(df_rf))
+            with col4: render_dashboard_column("FEMTO", get_stat_dict(df_femto, full=False))
+            with col5: render_dashboard_column("LORA", get_stat_dict(df_lora, full=False))
+
+            st.divider()
+            render_coworker_dashboard(df)
+                
+        else:
+            st.info("ERP Data 발췌 탭에서 데이터를 먼저 조회해 주세요.")
+
+    with tab2_2:
+        if not st.session_state.get('dt_in'):
+            st.info("먼저 ERP Data 발췌 탭에서 기준일을 입력하고 조회해주세요.")
+        else:
+            first_dt_str = st.session_state['dt_in'].split(',')[0].strip()
+            try:
+                prev_day = datetime.strptime(first_dt_str, '%Y%m%d') - timedelta(days=1)
+                prev_day_str = prev_day.strftime('%Y%m%d')
+                
+                st.subheader(f"{prev_day_str} 기준 전체 현황")
+
+                with st.spinner(f"{prev_day_str} 기준 전체 현황 데이터를 조회 중입니다..."):
+                    overall_df = fetch_overall_status_data(prev_day_str)
+                
+                if not overall_df.empty:
+                    # 전체 현황 요약
+                    is_femto_all = (overall_df['시설유형'] == '중계기') & (overall_df['장비유형'].str.contains('FEMTO', na=False))
+                    is_lora_all = (overall_df['시설유형'] == '기지국') & (overall_df['장비유형'].str.contains('LRGW', na=False))
+                    
+                    df_femto_all = overall_df[is_femto_all]
+                    df_lora_all = overall_df[is_lora_all]
+                    
+                    df_gijiguk_all = overall_df[(overall_df['시설유형'] == '기지국') & (~is_lora_all)]
+                    df_junggyegi_all = overall_df[(overall_df['시설유형'] == '중계기') & (~is_femto_all)]
+                    df_rf_all = overall_df[overall_df['시설유형'] == 'RF']
+
+                    col1_all, col2_all, col3_all, col4_all, col5_all = st.columns(5)
+                    with col1_all: render_dashboard_column("기지국", get_stat_dict(df_gijiguk_all))
+                    with col2_all: render_dashboard_column("중계기", get_stat_dict(df_junggyegi_all))
+                    with col3_all: render_dashboard_column("RF중계기", get_stat_dict(df_rf_all))
+                    with col4_all: render_dashboard_column("FEMTO", get_stat_dict(df_femto_all, full=False))
+                    with col5_all: render_dashboard_column("LORA", get_stat_dict(df_lora_all, full=False))
+
+                    st.divider()
+                    render_coworker_dashboard(overall_df)
+                    
+                    # 파트/포스트별 상세 현황
+                    st.subheader("파트/포스트별 상세 현황")
+                    
+                    def get_part_group(part_name):
+                        if pd.isna(part_name):
+                            return '미지정'
+                        base_name = part_name.split('_')[0]
+                        group_name = base_name.replace(' Access Infra팀', 'Access')
+                        group_name = group_name.replace('Access Infra팀', 'Access')
+                        group_name = group_name.replace('Access개선팀', 'Access개선')
+                        return group_name
+
+                    overall_df['파트/포스트 그룹'] = overall_df['파트/포스트'].apply(get_part_group)
+                    
+                    groups = sorted([g for g in overall_df['파트/포스트 그룹'].unique() if g != '미지정'])
+                    summary_data = []
+
+                    for group in groups:
+                        group_df = overall_df[overall_df['파트/포스트 그룹'] == group]
+                        
+                        is_femto_part = (group_df['시설유형'] == '중계기') & (group_df['장비유형'].str.contains('FEMTO', na=False))
+                        is_lora_part = (group_df['시설유형'] == '기지국') & (group_df['장비유형'].str.contains('LRGW', na=False))
+
+                        g_df = group_df[(group_df['시설유형'] == '기지국') & (~is_lora_part)]
+                        j_df = group_df[(group_df['시설유형'] == '중계기') & (~is_femto_part)]
+                        r_df = group_df[group_df['시설유형'] == 'RF']
+                        f_df = group_df[is_femto_part]
+                        l_df = group_df[is_lora_part]
+
+                        g_site_count = g_df[g_df['공대구분'].isin(['공대', '단독'])]['공용대표시설코드'].nunique()
+                        j_site_count = j_df[j_df['공대구분'].isin(['공대', '단독'])]['공용대표시설코드'].nunique()
+                        r_site_count = r_df[r_df['공대구분'].isin(['공대', '단독'])]['공용대표시설코드'].nunique()
+
+                        summary_data.append({
+                            "파트/포스트": group,
+                            "기지국 Site수": g_site_count,
+                            "기지국 시설수": len(g_df),
+                            "중계기 Site수": j_site_count,
+                            "중계기 시설수": len(j_df),
+                            "RF중계기 Site수": r_site_count,
+                            "RF중계기 시설수": len(r_df),
+                            "FEMTO 시설수": len(f_df),
+                            "LORA 시설수": len(l_df),
+                        })
+
+                    summary_df = pd.DataFrame(summary_data)
+                    st.dataframe(summary_df, use_container_width=True)
+                else:
+                    st.warning(f"{prev_day_str} 기준 전체 현황 데이터가 없습니다.")
+
+            except Exception as e:
+                st.error(f"날짜 형식 오류 또는 데이터 처리 중 문제가 발생했습니다: {e}")
+
+with tab3:
+    st.title("위험요소 (국립공원)")
+    st.info("국립공원 내에 위치한 기지국 및 중계기 현황입니다. (초기 로딩 시 데이터 조회 시간이 소요될 수 있습니다)")
+
+    with st.spinner("국립공원 위험요소 데이터를 조회 중입니다..."):
+        risk_df = fetch_risk_factors()
+
+    if not risk_df.empty:
+        # Access 팀 순서 정의 (가로축 정렬용)
+        access_order = [
+            '강남Access', '경기Access', '강북Access', '인천Access',
+            '경남Access', '경북Access', '서부Access', '충청Access', '강원Access'
+        ]
+
+        # 1. 기지국 현황 ('002')
+        st.subheader("1. 기지국 현황")
+        df_base = risk_df[risk_df['기지국'] == '002']
+        if not df_base.empty:
+            pivot_base = pd.pivot_table(
+                df_base,
+                index='국립공원명칭',
+                columns='현장운용팀',
+                values='통합시설코드',
+                aggfunc='nunique',
+                fill_value=0
+            )
+            # 존재하는 컬럼만 사용하여 순서 재정렬
+            cols_to_use = [col for col in access_order if col in pivot_base.columns]
+            # 만약 access_order 외의 팀이 있다면 뒤에 추가
+            other_cols = [col for col in pivot_base.columns if col not in access_order]
+            pivot_base = pivot_base[cols_to_use + other_cols]
+            
+            st.dataframe(pivot_base, use_container_width=True)
+        else:
+            st.warning("기지국 데이터가 없습니다.")
+
+        st.divider()
+
+        # 2. 중계기 현황 ('003')
+        st.subheader("2. 중계기 현황")
+        df_rep = risk_df[risk_df['기지국'] == '003']
+        if not df_rep.empty:
+            pivot_rep = pd.pivot_table(
+                df_rep,
+                index='국립공원명칭',
+                columns='현장운용팀',
+                values='통합시설코드',
+                aggfunc='nunique',
+                fill_value=0
+            )
+            # 존재하는 컬럼만 사용하여 순서 재정렬
+            cols_to_use = [col for col in access_order if col in pivot_rep.columns]
+            other_cols = [col for col in pivot_rep.columns if col not in access_order]
+            pivot_rep = pivot_rep[cols_to_use + other_cols]
+
+            st.dataframe(pivot_rep, use_container_width=True)
+        else:
+            st.warning("중계기 데이터가 없습니다.")
+            
+        # 전체 다운로드 버튼 (옵션)
+        # st.download_button(...) - 필요시 추가
+    else:
+        st.warning("조회된 국립공원 위험요소 데이터가 없습니다.")
+
+with tab4:
+    st.title("장비 검색 (전체 DB)")
+
+    # Date input for the search, making it independent
+    yesterday = datetime.now() - timedelta(days=1)
+    
+    col3_1, col3_2, col3_3, col3_4 = st.columns(4)
+    with col3_1:
+        search_dt = st.text_input('기준일 입력 ex) YYYYMMDD', value=yesterday.strftime('%Y%m%d'), key='search_dt_input')
+    with col3_2:
+        selected_sisul_names_tab3 = st.multiselect(
+            '시설유형 선택', 
+            options=list(sisul_type_options.keys()),
+            default=['기지국', '중계기', 'RF'],
+            key='sisul_select_tab3'
+        )
+        sisul_codes_tab3 = [sisul_type_options[name] for name in selected_sisul_names_tab3]
+    with col3_3:
+        selected_use_names_tab3 = st.multiselect(
+            '활용구분 선택', 
+            options=list(use_gubun_options.keys()),
+            default=['인수요청', '운용'],
+            key='use_select_tab3'
+        )
+        use_codes_tab3 = [use_gubun_options[name] for name in selected_use_names_tab3]
+    with col3_4:
+        selected_gongdae_tab3 = st.multiselect(
+            '공대구분 선택',
+            options=gongdae_gubun_options,
+            default=gongdae_gubun_options,
+            key='gongdae_select_tab3'
+        )
+        gongdae_codes_tab3 = [gongdae_gubun_mapping[name] for name in selected_gongdae_tab3]
+
+    search_option = st.radio(
+        "검색 기준 선택",
+        ('통합시설코드', '장비명'),
+        key='search_option_tab3'
+    )
+    
+    search_term = st.text_input("검색어 입력", key='search_term_tab3')
+
+    if st.button("검색", key='search_button_tab3'):
+        if not search_dt or not re.match(r'^\d{8}$', search_dt):
+            st.warning('올바른 기준일(YYYYMMDD)을 입력해주세요.')
+        elif not search_term.strip():
+            st.warning("검색어를 입력해주세요.")
+            st.session_state['search_result_df'] = pd.DataFrame()
+        elif equip_mapping_df.empty:
+            st.error("장비 매핑 데이터가 로드되지 않아 조회를 진행할 수 없습니다.")
+        else:
+            with st.spinner('조건에 맞는 장비를 조회 중입니다...'):
+                try:
+                    # SQL 레벨에서 필터링하여 필요한 데이터만 가져오는 함수 호출
+                    final_result_df = fetch_search_data(
+                        search_dt, 
+                        search_option, 
+                        search_term,
+                        sisul_codes_tab3,
+                        use_codes_tab3,
+                        gongdae_codes_tab3
+                    )
+                    
+                    if final_result_df.empty:
+                        st.warning("검색 결과가 없습니다.")
+                        st.session_state['search_result_df'] = pd.DataFrame()
+                    else:
+                        st.session_state['search_result_df'] = final_result_df
+                        
+                except Exception as e:
+                    st.error(f"데이터 검색 중 오류가 발생했습니다: {e}")
+                    st.session_state['search_result_df'] = pd.DataFrame()
+
+    # Display logic is outside the button click check
+    result_df_to_show = st.session_state.get('search_result_df', pd.DataFrame())
+    if not result_df_to_show.empty:
+        st.dataframe(result_df_to_show, use_container_width=True)
+        download_csv_button(result_df_to_show, f"search_result_{search_dt}_{search_term}", "검색 결과 다운로드")
